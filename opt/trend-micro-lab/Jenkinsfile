@@ -1,0 +1,264 @@
+pipeline {
+    agent any
+
+    environment {
+        SOURCE_DIR = '/opt/trend-micro-lab'
+        SCRIPT_SRC = '/opt/trend-micro-lab/scripts/trend-test.sh'
+    }
+
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timestamps()
+        timeout(time: 4, unit: 'HOURS')
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    parameters {
+        string(
+            name: 'AGENT_VERSION',
+            defaultValue: 'latest',
+            description: 'Trend Agent version (e.g. 20.0.3.31610) or "latest" to auto-detect'
+        )
+        choice(
+            name: 'DSM',
+            choices: ['VI1', 'CLO', 'CLA'],
+            description: 'Trend Micro Console (VI1 = Vision One, CLO = Cloud One, CLA = Classic)'
+        )
+        string(
+            name: 'TARGET_OS_LIST',
+            defaultValue: 'rhel,ubuntu,rocky,almalinux',
+            description: 'Comma-separated OS targets to test (rhel,ubuntu,rocky,almalinux)'
+        )
+        booleanParam(
+            name: 'BUILD_PACKER_IMAGES',
+            defaultValue: false,
+            description: 'Bake fresh Packer images before Terraform deployment (false = use existing OpenStack image IDs)'
+        )
+        string(
+            name: 'OPENSTACK_NETWORK',
+            defaultValue: 'private',
+            description: 'OpenStack network name for temporary test VMs'
+        )
+        string(
+            name: 'OPENSTACK_KEYPAIR',
+            defaultValue: 'trend-vm-key',
+            description: 'OpenStack keypair name matching trend-vm-ssh credential'
+        )
+        booleanParam(
+            name: 'VALIDATE_ONLY',
+            defaultValue: false,
+            description: 'Validate syntax and environment only without provisioning VMs'
+        )
+    }
+
+    stages {
+        stage('Prepare & Validate Environment') {
+            steps {
+                sh '''
+                set -euo pipefail
+                test -s "${SCRIPT_SRC}"
+                bash -n "${SCRIPT_SRC}"
+
+                for cmd in bash curl unzip jq bc packer terraform ssh scp; do
+                    command -v "$cmd" >/dev/null || { echo "Missing required tool: $cmd"; exit 1; }
+                done
+
+                mkdir -p "${WORKSPACE}/artifacts"
+                rm -rf "${WORKSPACE}/artifacts/"*
+                '''
+            }
+        }
+
+        stage('Detect Agent Version') {
+            steps {
+                script {
+                    if (params.AGENT_VERSION.trim().toLowerCase() == 'latest') {
+                        def mgrUrl = (params.DSM == 'CLO')
+                            ? 'https://workload.de-1.cloudone.trendmicro.com:443'
+                            : 'https://workload.ca-1.cloudone.trendmicro.com:443'
+
+                        def detected = sh(
+                            returnStdout: true,
+                            script: """
+                            set -euo pipefail
+                            curl -fsSL "${mgrUrl}/software/agent/RedHat_EL9/x86_64/" \
+                              | grep -oE '20\\.[0-9]+\\.[0-9]+\\.[0-9]+' \
+                              | sort -V | tail -1
+                            """
+                        ).trim()
+
+                        if (!detected) {
+                            error("Unable to auto-detect latest Trend Micro agent version from ${mgrUrl}")
+                        }
+                        env.RESOLVED_AGENT_VERSION = detected
+                    } else {
+                        if (!(params.AGENT_VERSION ==~ /^[0-9]{1,2}\.[0-9]+\.[0-9]+\.[0-9]{1,5}$/)) {
+                            error("Invalid AGENT_VERSION format: ${params.AGENT_VERSION}")
+                        }
+                        env.RESOLVED_AGENT_VERSION = params.AGENT_VERSION.trim()
+                    }
+                    echo "Target DSM=${params.DSM} | Resolved AGENT_VERSION=${env.RESOLVED_AGENT_VERSION}"
+                }
+            }
+        }
+
+        stage('Provision, Validate & Collect Results') {
+            when {
+                expression { !params.VALIDATE_ONLY }
+            }
+            steps {
+                script {
+                    // Map base OpenStack source images per OS
+                    def baseImages = [
+                        rhel     : 'RHEL-9.4-x86_64',
+                        ubuntu   : 'Ubuntu-22.04-x86_64',
+                        rocky    : 'Rocky-9-x86_64',
+                        almalinux: 'AlmaLinux-9-x86_64'
+                    ]
+
+                    def osTargets = params.TARGET_OS_LIST.split(',').collect { it.trim().toLowerCase() }.findAll { it }
+                    def parallelStages = [:]
+                    def overallFailures = Collections.synchronizedList([])
+
+                    osTargets.each { osName ->
+                        parallelStages[osName] = {
+                            def tfWorkspace = "${osName}-${env.BUILD_NUMBER}"
+                            def osArtifactDir = "${WORKSPACE}/artifacts/${osName}"
+                            def vmIp = ''
+
+                            try {
+                                withCredentials([
+                                    file(credentialsId: 'openstack-openrc', variable: 'OPENRC_FILE'),
+                                    sshUserPrivateKey(credentialsId: 'trend-vm-ssh', keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER')
+                                ]) {
+                                    // 1. Optional Packer Image Build
+                                    def targetImage = baseImages[osName]
+                                    if (params.BUILD_PACKER_IMAGES) {
+                                        targetImage = sh(
+                                            returnStdout: true,
+                                            script: """
+                                            set -euo pipefail
+                                            source "\$OPENRC_FILE"
+                                            cd "${SOURCE_DIR}/packer"
+                                            packer init .
+                                            packer build -machine-readable \
+                                              -var "os_type=${osName}" \
+                                              -var "source_image_name=${baseImages[osName]}" \
+                                              -var "network_id=${params.OPENSTACK_NETWORK}" \
+                                              trend-test-image.pkr.hcl | tee "${WORKSPACE}/packer-${osName}.log"
+                                            grep 'artifact,0,id' "${WORKSPACE}/packer-${osName}.log" | awk -F':' '{print \$NF}' | tail -1
+                                            """
+                                        ).trim()
+                                    }
+
+                                    // 2. Terraform Provision Temporary VM
+                                    vmIp = sh(
+                                        returnStdout: true,
+                                        script: """
+                                        set -euo pipefail
+                                        source "\$OPENRC_FILE"
+                                        cd "${SOURCE_DIR}/terraform"
+                                        terraform init -input=false >/dev/null
+                                        terraform workspace new "${tfWorkspace}" || terraform workspace select "${tfWorkspace}"
+
+                                        IMAGE_ID=\$(openstack image show "${targetImage}" -f value -c id)
+                                        terraform apply -auto-approve -input=false \
+                                          -var "os_type=${osName}" \
+                                          -var "instance_name=trend-ci-${osName}-${env.BUILD_NUMBER}" \
+                                          -var "image_id=\${IMAGE_ID}" \
+                                          -var "network_name=${params.OPENSTACK_NETWORK}" \
+                                          -var "key_pair=${params.OPENSTACK_KEYPAIR}" >/dev/null
+
+                                        terraform output -raw vm_ip
+                                        """
+                                    ).trim()
+
+                                    echo "[${osName}] Provisioned temporary VM at ${vmIp}"
+
+                                    // 3. Wait for SSH & Execute trend-test.sh
+                                    def credBindings = []
+                                    if (params.DSM != 'CLA') {
+                                        def prefix = "trend-${params.DSM.toLowerCase()}"
+                                        credBindings = [
+                                            string(credentialsId: "${prefix}-tenant-id", variable: 'TM_TENANT_ID'),
+                                            string(credentialsId: "${prefix}-token", variable: 'TM_TOKEN'),
+                                            string(credentialsId: "${prefix}-policy-id", variable: 'TM_POLICY_ID'),
+                                            string(credentialsId: "${prefix}-group-id", variable: 'TM_GROUP_ID')
+                                        ]
+                                    }
+
+                                    withCredentials(credBindings) {
+                                        sh """
+                                        set -euo pipefail
+                                        mkdir -p "${osArtifactDir}"
+
+                                        for i in \$(seq 1 30); do
+                                            if ssh -i "\$SSH_KEY" -o StrictHostKeyChecking=no -o ConnectTimeout=5 "\${SSH_USER}@${vmIp}" "echo ready" >/dev/null 2>&1; then
+                                                break
+                                            fi
+                                            sleep 10
+                                        done
+
+                                        scp -i "\$SSH_KEY" -o StrictHostKeyChecking=no "${SCRIPT_SRC}" "\${SSH_USER}@${vmIp}:/tmp/trend-test.sh"
+
+                                        ssh -i "\$SSH_KEY" -o StrictHostKeyChecking=no "\${SSH_USER}@${vmIp}" \
+                                            "sudo TM_TENANT_ID='\${TM_TENANT_ID:-}' \
+                                                  TM_TOKEN='\${TM_TOKEN:-}' \
+                                                  TM_POLICY_ID='\${TM_POLICY_ID:-}' \
+                                                  TM_GROUP_ID='\${TM_GROUP_ID:-}' \
+                                                  TM_RESULTS_FILE='/tmp/results.tsv' \
+                                                  bash /tmp/trend-test.sh -v '${env.RESOLVED_AGENT_VERSION}' -c '${params.DSM}'"
+
+                                        scp -i "\$SSH_KEY" -o StrictHostKeyChecking=no "\${SSH_USER}@${vmIp}:/tmp/results.tsv" "${osArtifactDir}/results.tsv"
+                                        scp -i "\$SSH_KEY" -o StrictHostKeyChecking=no "\${SSH_USER}@${vmIp}:./trend-test.log" "${osArtifactDir}/trend-test.log" || true
+                                        """
+                                    }
+                                }
+
+                                // 4. Evaluate OS Results
+                                def content = readFile("${osArtifactDir}/results.tsv").trim()
+                                echo "=== [${osName}] Results ===\n${content}"
+                                content.split('\n').each { line ->
+                                    def parts = line.split('\t')
+                                    if (parts.size() >= 2) {
+                                        def tName = parts[0].trim()
+                                        def tStat = parts[1].trim()
+                                        if (tStat == 'FAIL' || (tStat == 'SKIP' && tName != 'sap_scanner')) {
+                                            overallFailures << "${osName}:${tName}(${tStat})"
+                                        }
+                                    }
+                                }
+                            } finally {
+                                // 5. Always Destroy Temporary Infrastructure
+                                withCredentials([file(credentialsId: 'openstack-openrc', variable: 'OPENRC_FILE')]) {
+                                    sh """
+                                    set +e
+                                    source "\$OPENRC_FILE"
+                                    cd "${SOURCE_DIR}/terraform"
+                                    terraform workspace select "${tfWorkspace}"
+                                    terraform destroy -auto-approve -input=false
+                                    terraform workspace select default
+                                    terraform workspace delete -force "${tfWorkspace}"
+                                    """
+                                }
+                            }
+                        }
+                    }
+
+                    parallel parallelStages
+
+                    if (!overallFailures.isEmpty()) {
+                        error("Regression failures detected: ${overallFailures.join(', ')}")
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: 'artifacts/**', allowEmptyArchive: true
+        }
+    }
+}

@@ -1,0 +1,60 @@
+/opt/trend-micro-lab/scripts/AgentDeploymentScript_Linux.sh: line 62: DSM: DSM variable not set
+[INFO] Downloading platform detection script
+[INFO] Platform: RedHat_EL9/x86_64/
+[INFO] Downloading agent package
+[INFO] Installing package
+warning: /tmp/agent.rpm: Header V4 RSA/SHA512 Signature, key ID e1051cbd: NOKEY
+Verifying...                          ########################################
+Preparing...                          ########################################
+Begin Agent weak cert validation ...
+Stopping old versions...
+/var/opt/ds_agent /
+/
+Updating / installing...
+ds_agent-20.0.3-31610.el9             ########################################
+This installer is PGP signed, signature is RSA/SHA512 RSA/SHA512
+enable ds_agent service with systemd
+Created symlink /etc/systemd/system/multi-user.target.wants/ds_agent.service → /usr/lib/systemd/system/ds_agent.service.
+2026-11-30 22:28:37.000000 [+0000]: [Info/5] | SQLITE_INFO[283]: recovered 306 frames from WAL file /var/opt/ds_agent/dsa_core/ds_agent.db-wal | dsa/core/db/SqliteDb.cpp:629:dsa_sqlite3_logerror | 41987:7F14D6540640:CScriptThread
+2026-11-30 22:28:37.799066 [+0000]: [Info/5] | Format version: 2 | ...space/build_dsa-core_master/dsa/core/scripts/dsa_9up.lua:199:get_format_version | 41987:7F14D6540640:CScriptThread
+2026-11-30 22:28:37.802667 [+0000]: [Info/5] | no migration needed for db /var/opt/ds_agent/dsa_core/ds_agent.db | ...space/build_dsa-core_master/dsa/core/scripts/dsa_9up.lua:219:(null) | 41987:7F14D6540640:CScriptThread
+Cleaning up / removing...
+ds_agent-20.0.3-18160.el9             ########################################
+Reset BLP
+DSA service started
+[INFO] Agent binaries detected
+[INFO] ds_agent service running
+[INFO] Activating agent
+HTTP Status: 200 - OK
+2026-11-30 22:29:11.248912 [+0000]: Activation will be re-attempted 30 time(s) in case of failure
+2026-11-30 22:29:11.249079 [+0000]: dsa_control
+HTTP Status: 200 - OK
+Response:
+Attempting to connect to https://agents.workload.ca-1.cloudone.trendmicro.com:443/
+SSL handshake completed successfully - initiating command session.
+Connected with ECDHE-RSA-AES256-GCM-SHA384 to peer at agents.workload.ca-1.cloudone.trendmicro.com
+Received a 'GetHostInfo' command from the manager.
+Received a 'SetDSMCert' command from the manager.
+Received a 'SetAgentCredentials' command from the manager.
+Received a 'GetAgentEvents' command from the manager.
+Received a 'SetAgentStatus' command from the manager.
+Received a 'GetInterfaces' command from the manager.
+Received a 'GetAgentEvents' command from the manager.
+Received a 'GetHostMetaDataQueryCapabilities' command from the manager.
+Received a 'GetHostMetaData' command from the manager.
+Received a 'GetCapabilities' command from the manager.
+Received a 'GetAgentStatus' command from the manager.
+Received a 'GetAgentEvents' command from the manager.
+Received a 'GetDockerVersion' command from the manager.
+Received a 'GetCRIOVersion' command from the manager.
+Received a 'GetPodmanVersion' command from the manager.
+Received a 'SetXDRInformation' command from the manager.
+Received a 'SetSecurityConfiguration' command from the manager.
+Received a 'GetAgentEvents' command from the manager.
+Received a 'GetAgentStatus' command from the manager.
+Received a 'GetIoT' command from the manager.
+Received a 'SetIoT' command from the manager.
+Received a 'SetDSMCACert' command from the manager.
+Command session completed.
+[WARNING] Registration status could not be confirmed
+[INFO] Trend Agent installation completed
